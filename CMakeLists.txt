@@ -76,7 +76,6 @@ set(VPP_APPID "f8322cc0-a777-4f99-bfa5-ecb6f063ee41" CACHE PATH "The unique ID o
 set(VPP_BUILD_TAG "${EFFICIENTAT_VAMP_PLUGIN_BUILD_TAG}" CACHE STRING "The current tag of the project" FORCE)
 set(VPP_ABOUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/Resources/About.txt" CACHE PATH "The about file to add to the distribution" FORCE)
 set(VPP_CHANGELOG_FILE "${CMAKE_CURRENT_SOURCE_DIR}/Resources/ChangeLog.txt" CACHE PATH "The changelog file to add to the distribution" FORCE)
-set(VPP_ICON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/Resources/Ircam-logo-noir-RS.png" CACHE PATH "The icon file to add to the distribution" FORCE)
 set(VPP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/package CACHE PATH "The directory of the package" FORCE)
 include(vamp-plugin-packager/vamp-plugin-packager.cmake)
 
