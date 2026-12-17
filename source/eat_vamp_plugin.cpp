@@ -1,3 +1,4 @@
+// Rewrite of the whole file line by line with comments and simplifications
 #include "eat_vamp_plugin.h"
 #include <algorithm>
 #include <array>
@@ -18,8 +19,13 @@
 
 namespace
 {
-    constexpr size_t kBatchSize = 8;
-    constexpr double kHopDuration = 2.5;
+	// segment length and sample rate depends on the model.
+	// The hop is the distance between the start of 2 consecutive segments (or 'windows')
+
+	// we send windows in a batch for optimization
+	constexpr size_t kBatchSize = 8;
+	// standared hop time in seconds
+	constexpr double kHopDuration = 2.5;
 
     std::vector<std::filesystem::path> const& getModelPaths()
     {
@@ -56,43 +62,126 @@ namespace
         return paths;
     }
 
-    // Blackman windowed-sinc low-pass filter that removes the frequencies above the Nyquist frequency
-    std::vector<float> makeLowPassFilter(double ratio)
-    {
-        if(ratio <= 1.0)
-        {
-            return {1.0f};
-        }
-        auto const cutoff = 0.5 / ratio;
-        auto const size = static_cast<size_t>(std::ceil(5.5 * ratio / 0.0625)) | 1;
-        std::vector<double> filter(size);
-        for(size_t n = 0; n < size; ++n)
-        {
-            auto const x = static_cast<double>(n) - static_cast<double>(size / 2);
-            auto const sinc = x == 0.0 ? 2.0 * cutoff : std::sin(2.0 * std::numbers::pi * cutoff * x) / (std::numbers::pi * x);
-            auto const phase = 2.0 * std::numbers::pi * static_cast<double>(n) / static_cast<double>(size - 1);
-            filter[n] = sinc * (0.42 - 0.5 * std::cos(phase) + 0.08 * std::cos(2.0 * phase));
-        }
-        auto const sum = std::accumulate(filter.cbegin(), filter.cend(), 0.0);
-        std::vector<float> result;
-        for(auto const value : filter)
-        {
-            result.push_back(static_cast<float>(value / sum));
-        }
-        return result;
-    }
+	// Blackman windowed-sinc low-pass filter that removes the frequencies above the Nyquist frequency of the target rate.
+	// ratio = sourceRate / targetRate, the filter is only needed when downsampling (ratio > 1)
+	std::vector<float> makeLowPassFilter(double ratio)
+	{
+		if(ratio <= 1.0)
+		{
+			return {1.0f};
+		}
+		auto const cutoff = 0.5 / ratio; // in cycles per source sample
+		auto const size = static_cast<size_t>(std::ceil(5.5 * ratio / 0.0625)) | 1; // odd size, so the filter has a center tap
+		std::vector<double> filter(size);
+		for(size_t n = 0; n < size; ++n)
+		{
+			auto const x = static_cast<double>(n) - static_cast<double>(size / 2);
+			auto const sinc = x == 0.0 ? 2.0 * cutoff : std::sin(2.0 * std::numbers::pi * cutoff * x) / (std::numbers::pi * x);
+			auto const phase = 2.0 * std::numbers::pi * static_cast<double>(n) / static_cast<double>(size - 1);
+			filter[n] = sinc * (0.42 - 0.5 * std::cos(phase) + 0.08 * std::cos(2.0 * phase));
+		}
+		// normalized so the gain at 0 Hz is exactly 1
+		auto const sum = std::accumulate(filter.cbegin(), filter.cend(), 0.0);
+		std::vector<float> result;
+		for(auto const value : filter)
+		{
+			result.push_back(static_cast<float>(value / sum));
+		}
+		return result;
+	}
 
-    // Removes the samples of the buffer before the position (counted from the start of the stream)
-    void dropSamples(std::vector<float>& buffer, size_t& offset, size_t position)
-    {
-        if(position > offset)
-        {
-            auto const count = std::min(position - offset, buffer.size());
-            buffer.erase(buffer.begin(), std::next(buffer.begin(), static_cast<std::ptrdiff_t>(count)));
-            offset += count;
-        }
-    }
-} // namespace
+	// Removes the samples of the buffer before the position (counted from the start of the stream)
+	void dropSamples(std::vector<float>& buffer, size_t& offset, size_t position)
+	{
+		if(position > offset)
+		{
+			auto const count = std::min(position - offset, buffer.size());
+			buffer.erase(buffer.begin(), std::next(buffer.begin(), static_cast<std::ptrdiff_t>(count)));
+			offset += count;
+		}
+	}
+}
+
+EfficientAT::Resampler::Resampler(double sourceRate, double targetRate)
+: mRatio(sourceRate / targetRate)
+, mFilter(makeLowPassFilter(mRatio))
+{
+	reset();
+}
+
+void EfficientAT::Resampler::reset()
+{
+	// The filter is centered on each sample, so it needs filterSize / 2 samples before the first one (+1 for the interpolation).
+	// These zeros are not part of the stream, they are the "virtual" samples before it started.
+	mInput.assign(mFilter.size() / 2 + 1, 0.0f);
+	mInputOffset = 0;
+	mNumInputSamples = 0;
+	mNumOutputSamples = 0;
+}
+
+void EfficientAT::Resampler::push(float const* data, size_t count)
+{
+	mInput.insert(mInput.end(), data, data + count);
+	mNumInputSamples += count;
+}
+
+// Low-pass filter and 4-point Lagrange interpolation.
+// reset() puts (filterSize / 2 + 1) zeros before the audio, so mInput[i] holds the audio sample i - (filterSize / 2 + 1).
+// Thanks to this shift, the filterSize values starting at mInput[position + k] are centered on the audio sample
+// position - 1 + k: reading from 'position' directly gives the 4 filtered points needed by the interpolation.
+void EfficientAT::Resampler::pull(std::vector<float>& output, bool isEnd)
+{
+	auto const filterSize = mFilter.size();
+
+	// The output sample n is between the input samples 'position' and 'position + 1', at 'position + f' with f in [0, 1)
+	auto const getTime = [this](size_t n)
+	{
+		return static_cast<double>(n) * mRatio;
+	};
+	auto const getPosition = [&](size_t n)
+	{
+		return static_cast<size_t>(getTime(n));
+	};
+
+	// Number of output samples of the whole stream: unknown until the end
+	auto numSamples = std::numeric_limits<size_t>::max();
+	if(isEnd)
+	{
+		// zeros so the last samples have all the input they need, and we stop at the real duration of the stream
+		mInput.insert(mInput.end(), filterSize + 2, 0.0f);
+		numSamples = static_cast<size_t>(std::ceil(static_cast<double>(mNumInputSamples) / mRatio));
+	}
+
+	// The output sample n reads mInput up to the index position + filterSize + 2 (the last tap of the 4th point).
+	// If it hasn't been received yet, the sample waits for the next call.
+	auto const hasEnoughInput = [&](size_t n)
+	{
+		return getPosition(n) + filterSize + 2 < mInputOffset + mInput.size();
+	};
+
+	// numSample is max except on the last call.
+	while(mNumOutputSamples < numSamples && hasEnoughInput(mNumOutputSamples))
+	{
+		auto const time = getTime(mNumOutputSamples);
+		auto const position = getPosition(mNumOutputSamples);
+
+		// The filtered input samples at position - 1, position, position + 1 and position + 2
+		auto const input = std::next(mInput.cbegin(), static_cast<std::ptrdiff_t>(position - mInputOffset));
+		std::array<float, 4> y;
+		for(size_t i = 0; i < y.size(); ++i)
+		{
+			y[i] = std::inner_product(mFilter.cbegin(), mFilter.cend(), std::next(input, static_cast<std::ptrdiff_t>(i)), 0.0f);
+		}
+
+		// Cubic Lagrange interpolation through the 4 points, evaluated at f
+		auto const f = static_cast<float>(time - static_cast<double>(position));
+		output.push_back(-f * (f - 1.0f) * (f - 2.0f) / 6.0f * y[0] + (f + 1.0f) * (f - 1.0f) * (f - 2.0f) / 2.0f * y[1] - (f + 1.0f) * f * (f - 2.0f) / 2.0f * y[2] + (f + 1.0f) * f * (f - 1.0f) / 6.0f * y[3]);
+		++mNumOutputSamples;
+	}
+
+	// The input before the next output sample is not needed anymore
+	dropSamples(mInput, mInputOffset, getPosition(mNumOutputSamples));
+}
 
 EfficientAT::Plugin::Plugin(float inputSampleRate)
 : Vamp::Plugin(inputSampleRate)
@@ -101,6 +190,7 @@ EfficientAT::Plugin::Plugin(float inputSampleRate)
 
 bool EfficientAT::Plugin::loadModel()
 {
+	// skip if already loaded
     if(mLoadedModelIndex == mModelIndex)
     {
         return true;
@@ -116,7 +206,9 @@ bool EfficientAT::Plugin::loadModel()
     }
     try
     {
+		// load the file
         mModel = torch::jit::load(models[mModelIndex].string());
+		// Switches to inference mode
         mModel.eval();
         mModelSampleRate = static_cast<double>(mModel.run_method("sample_rate").toInt());
         mSegmentLength = static_cast<size_t>(mModel.run_method("segment_length").toInt());
@@ -160,26 +252,28 @@ bool EfficientAT::Plugin::loadModel()
     return true;
 }
 
+// VAMP method called by the host before process()
 bool EfficientAT::Plugin::initialise(size_t channels, size_t stepSize, size_t blockSize)
 {
+    // mono inputs, no overlapping input blocks, load model into memory
     if(channels != 1 || stepSize != blockSize || !loadModel())
     {
         return false;
     }
     mBlockSize = blockSize;
     mHopSize = std::min(static_cast<size_t>(std::round(mModelSampleRate * kHopDuration)), mSegmentLength);
-    mRatio = static_cast<double>(getInputSampleRate()) / mModelSampleRate;
-    mFilter = makeLowPassFilter(mRatio);
+    mResampler.emplace(static_cast<double>(getInputSampleRate()), mModelSampleRate);
     reset();
     return true;
 }
 
 void EfficientAT::Plugin::reset()
 {
+    if(mResampler.has_value())
+    {
+        mResampler->reset();
+    }
     // the first window is centered on the first hop.
-    mInput.assign(mFilter.size() / 2 + 1, 0.0f);
-    mInputOffset = 0;
-    mNumInputSamples = 0;
     mSamples.assign((mSegmentLength - mHopSize) / 2, 0.0f);
     mSamplesOffset = 0;
     mNumSamples = 0;
@@ -280,21 +374,26 @@ float EfficientAT::Plugin::getParameter(std::string paramid) const
     return paramid == "model" ? static_cast<float>(mModelIndex) : 0.0f;
 }
 
+// VAMP method called by host in a sequential loop, depending on BlockSize and HopSize
 EfficientAT::Plugin::FeatureSet EfficientAT::Plugin::process(float const* const* inputBuffers, [[maybe_unused]] Vamp::RealTime timestamp)
 {
-    mInput.insert(mInput.end(), inputBuffers[0], inputBuffers[0] + mBlockSize);
-    mNumInputSamples += mBlockSize;
+    mResampler->push(inputBuffers[0], mBlockSize);
 
     FeatureSet fs;
-    resample(false);
+    mResampler->pull(mSamples, false);
+    mNumSamples = mResampler->getNumOutputSamples();
+
     analyse(fs, false);
     return fs;
 }
 
+// VAMP method called by host on last call
 EfficientAT::Plugin::FeatureSet EfficientAT::Plugin::getRemainingFeatures()
 {
     FeatureSet fs;
-    resample(true);
+    mResampler->pull(mSamples, true);
+    mNumSamples = mResampler->getNumOutputSamples();
+
     analyse(fs, true);
     runModel(fs);
     if(mMarker.has_value())
@@ -305,41 +404,6 @@ EfficientAT::Plugin::FeatureSet EfficientAT::Plugin::getRemainingFeatures()
     return fs;
 }
 
-// Converts the input to the sample rate of the model: low-pass filter and 4-point Lagrange interpolation.
-// The output sample n is at the position n * ratio of the input, mInput[i] contains the input sample
-// i - (filter size / 2 + 1) because of the zeros added at the start.
-void EfficientAT::Plugin::resample(bool isEnd)
-{
-    auto const filterSize = mFilter.size();
-    auto numSamples = std::numeric_limits<size_t>::max();
-    if(isEnd)
-    {
-        mInput.insert(mInput.end(), filterSize + 2, 0.0f);
-        numSamples = static_cast<size_t>(std::ceil(static_cast<double>(mNumInputSamples) / mRatio));
-    }
-
-    while(mNumSamples < numSamples)
-    {
-        auto const time = static_cast<double>(mNumSamples) * mRatio;
-        auto const position = static_cast<size_t>(time);
-        if(position + filterSize + 2 >= mInputOffset + mInput.size())
-        {
-            break;
-        }
-        // The filtered input samples at position - 1, position, position + 1 and position + 2
-        auto const input = std::next(mInput.cbegin(), static_cast<std::ptrdiff_t>(position - mInputOffset));
-        std::array<float, 4> y;
-        for(size_t i = 0; i < y.size(); ++i)
-        {
-            y[i] = std::inner_product(mFilter.cbegin(), mFilter.cend(), std::next(input, static_cast<std::ptrdiff_t>(i)), 0.0f);
-        }
-        auto const f = static_cast<float>(time - static_cast<double>(position));
-        mSamples.push_back(-f * (f - 1.0f) * (f - 2.0f) / 6.0f * y[0] + (f + 1.0f) * (f - 1.0f) * (f - 2.0f) / 2.0f * y[1] - (f + 1.0f) * f * (f - 2.0f) / 2.0f * y[2] + (f + 1.0f) * f * (f - 1.0f) / 6.0f * y[3]);
-        ++mNumSamples;
-    }
-    dropSamples(mInput, mInputOffset, static_cast<size_t>(static_cast<double>(mNumSamples) * mRatio));
-}
-
 void EfficientAT::Plugin::analyse(FeatureSet& fs, bool isEnd)
 {
     if(isEnd)
@@ -347,6 +411,8 @@ void EfficientAT::Plugin::analyse(FeatureSet& fs, bool isEnd)
         mSamples.insert(mSamples.end(), mSegmentLength, 0.0f);
     }
 
+	// 1. Stop frame generation once a hop's start time reaches or passes the true end of the audio
+	// 2. the entire window has arrived in mSamples
     while(mNextFrame * mHopSize < mNumSamples && mNextFrame * mHopSize + mSegmentLength <= mSamplesOffset + mSamples.size())
     {
         auto const window = std::next(mSamples.cbegin(), static_cast<std::ptrdiff_t>(mNextFrame * mHopSize - mSamplesOffset));
@@ -357,6 +423,7 @@ void EfficientAT::Plugin::analyse(FeatureSet& fs, bool isEnd)
             runModel(fs);
         }
     }
+	// reset buffers
     dropSamples(mSamples, mSamplesOffset, mNextFrame * mHopSize);
 }
 
@@ -368,9 +435,13 @@ void EfficientAT::Plugin::runModel(FeatureSet& fs)
     }
     try
     {
+		// Disables PyTorch autograd tracking during inference, avoiding activation caching and speeding up execution
         torch::NoGradGuard noGrad;
+		// wrap mBatch into a 3D tensor
         auto const input = torch::from_blob(mBatch.data(), {static_cast<long long>(mBatchFrames.size()), 1, static_cast<long long>(mSegmentLength)}).to(mDevice);
+		// actuall call of the model
         auto const output = mModel.forward({input}).toTuple()->elements()[0].toTensor();
+		// use sigmoid because AudioSet is multi-label
         auto const scores = torch::sigmoid(output).to(torch::kCPU).contiguous();
         auto const numClasses = mClassNames.size();
         if(scores.size(-1) != static_cast<long long>(numClasses))
@@ -381,11 +452,13 @@ void EfficientAT::Plugin::runModel(FeatureSet& fs)
         auto const sampleRate = static_cast<unsigned int>(mModelSampleRate);
         for(size_t i = 0; i < mBatchFrames.size(); ++i)
         {
+			// the scores at each frame
             auto const* frameScores = scores.data_ptr<float>() + i * numClasses;
             auto const best = std::max_element(frameScores, frameScores + numClasses);
             auto const& label = mClassNames[static_cast<size_t>(best - frameScores)];
-            // The last frame is clipped to the end of the audio
+			// boundaries of each hop into the VAMP SDK high-precision timestamp class
             auto const start = Vamp::RealTime::frame2RealTime(static_cast<long>(mBatchFrames[i] * mHopSize), sampleRate);
+            // The last frame is clipped to the end of the audio
             auto const end = Vamp::RealTime::frame2RealTime(static_cast<long>(std::min((mBatchFrames[i] + 1) * mHopSize, mNumSamples)), sampleRate);
 
             Feature column;
@@ -425,14 +498,17 @@ void EfficientAT::Plugin::runModel(FeatureSet& fs)
 
 extern "C"
 {
+	// VAMP SDK entrypointfigurine
     VampPluginDescriptor const* vampGetPluginDescriptor(unsigned int version, unsigned int index)
+	{
+		// the adapter is used to convert Plugin (inherited from the VampPlugin class) to a PluginDescriptor, exposed to the host software as a C struct containing attributes and methods
+		static Vamp::PluginAdapter<EfficientAT::Plugin> adapter;
+		// the library contains only one plugin (index 0)
+		return version >= 1 && index == 0 ? adapter.getDescriptor() : nullptr;
+	}
+	
+	IVE_EXTERN IvePluginDescriptor const* iveGetPluginDescriptor(unsigned int version, unsigned int index)
     {
-        static Vamp::PluginAdapter<EfficientAT::Plugin> adapter;
-        return version >= 1 && index == 0 ? adapter.getDescriptor() : nullptr;
-    }
-
-    IVE_EXTERN IvePluginDescriptor const* iveGetPluginDescriptor(unsigned int version, unsigned int index)
-    {
-        return version >= 1 && index == 0 ? Ive::PluginAdapter::getDescriptor<EfficientAT::Plugin>() : nullptr;
-    }
+		return version >= 1 && index == 0 ? Ive::PluginAdapter::getDescriptor<EfficientAT::Plugin>() : nullptr;
+	}
 }

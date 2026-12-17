@@ -11,6 +11,33 @@
 
 namespace EfficientAT
 {
+	// resampling is converting from a sample rate to another
+	// when upsampling, we have to interpolate what the amplitude should be between frames
+	// when downsampling, frequencies above the Nyquist limit can't be represented, and would create noise without a low-pass filter to remove them
+	class Resampler
+	{
+	public:
+		Resampler(double sourceRate, double targetRate);
+
+		// Back to the initial state, to start a new stream
+		void reset();
+		// Gives the next input samples (any count, they are buffered)
+		void push(float const* data, size_t count);
+		// Appends to the output all the samples that can be computed with the input received so far.
+		// With isEnd, the stream is over: the remaining samples are flushed (the end is padded with zeros)
+		void pull(std::vector<float>& output, bool isEnd);
+		// Total number of output samples produced since the last reset
+		size_t getNumOutputSamples() const { return mNumOutputSamples; }
+
+	private:
+		double mRatio = 1.0; // sourceRate / targetRate: output sample n is at the position n * mRatio of the input
+		std::vector<float> mFilter; // low-pass filter, the identity {1} when not downsampling
+		std::vector<float> mInput; // buffered input, mInput[i] is the input sample (mInputOffset + i) of the stream
+		size_t mInputOffset = 0;
+		size_t mNumInputSamples = 0;
+		size_t mNumOutputSamples = 0;
+	};
+
     class Plugin
     : public Vamp::Plugin
     , public Ive::PluginExtension
@@ -44,8 +71,7 @@ namespace EfficientAT
         FeatureSet getRemainingFeatures() override;
 
     private:
-        bool loadModel();
-        void resample(bool isEnd);
+		bool loadModel();
         void analyse(FeatureSet& fs, bool isEnd);
         void runModel(FeatureSet& fs);
 
@@ -60,11 +86,7 @@ namespace EfficientAT
         size_t mBlockSize = 0;
 
         // Resampling from the input sample rate to the model sample rate
-        double mRatio = 1.0;
-        std::vector<float> mFilter;
-        std::vector<float> mInput;
-        size_t mInputOffset = 0;
-        size_t mNumInputSamples = 0;
+        std::optional<Resampler> mResampler;
         std::vector<float> mSamples;
         size_t mSamplesOffset = 0;
         size_t mNumSamples = 0;
